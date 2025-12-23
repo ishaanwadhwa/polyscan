@@ -1,4 +1,7 @@
 import type { AlertEvent } from '../rules/types.js';
+import type { EnrichedAlert } from '../enrich/types.js';
+import type { DigestMessage, DigestEventGroup, DigestItem } from './digest.js';
+import { formatInvestigationLinksHtml } from '../enrich/investigation.js';
 import { config } from '../config.js';
 
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
@@ -9,16 +12,30 @@ const HTTP_TIMEOUT_MS = 10000;
 const MAX_BACKOFF_MS = 60000;
 // Default delay between messages in ms
 const DEFAULT_SEND_DELAY_MS = 100;
+// Telegram message length limit
+const TELEGRAM_MAX_LENGTH = 4096;
+
+// Max length for truncated fields (prevents single long lines breaking HTML)
+const MAX_TITLE_LENGTH = 200;
+const MAX_MESSAGE_LENGTH = 300;
 
 /**
  * Escape HTML special characters for Telegram
  */
-function escapeHtml(text: string): string {
+export function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+/**
+ * Truncate text to max length with ellipsis
+ */
+function truncate(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  return text.slice(0, maxLength - 3) + '...';
 }
 
 /**
@@ -40,21 +57,22 @@ function escapeUrl(url: string): string | null {
 }
 
 /**
- * Format an alert for Telegram message
+ * Format an alert for Telegram message (V1 format)
  * All user-generated content is properly escaped
+ * FIX: Truncate long fields to prevent HTML split issues
  */
 function formatAlertMessage(alert: AlertEvent): string {
   const escapedUrl = escapeUrl(alert.url);
   const linkLine = escapedUrl
     ? `🔗 <a href="${escapedUrl}">View on Polymarket</a>`
-    : `🔗 ${escapeHtml(alert.url)}`;
+    : `🔗 ${escapeHtml(truncate(alert.url, MAX_TITLE_LENGTH))}`;
 
   const lines = [
     `🚨 <b>${escapeHtml(alert.ruleName)}</b>`,
     '',
-    `📌 <b>${escapeHtml(alert.title)}</b>`,
+    `📌 <b>${escapeHtml(truncate(alert.title, MAX_TITLE_LENGTH))}</b>`,
     '',
-    escapeHtml(alert.message), // Escape the message too - it may contain user content
+    escapeHtml(truncate(alert.message, MAX_MESSAGE_LENGTH)),
     '',
     `YES: <b>${(alert.yesPrice * 100).toFixed(1)}%</b> | NO: <b>${(alert.noPrice * 100).toFixed(1)}%</b>`,
     '',
@@ -64,11 +82,207 @@ function formatAlertMessage(alert: AlertEvent): string {
   return lines.join('\n');
 }
 
+/**
+ * Format price direction with emoji
+ */
+function formatPriceDirection(dir: string): string {
+  if (dir === 'up') return '📈';
+  if (dir === 'down') return '📉';
+  return '➡️';
+}
+
+/**
+ * Format a critical alert (V2 format with context + investigation)
+ * FIX: Truncate long fields to prevent HTML split issues
+ */
+export function formatCriticalAlert(alert: EnrichedAlert): string {
+  const ctx = alert.context;
+  const dir = formatPriceDirection(ctx.price.priceDirectionShort);
+
+  // Critical reasons
+  const reasons = (alert.details.criticalReasons as string[]) ?? [];
+  const reasonsLine = reasons.length > 0 ? `⚡ ${reasons.join(', ')}` : '';
+
+  // Context summary
+  const priceLine = ctx.price.yesPrev !== null
+    ? `${dir} YES: ${(ctx.price.yesPrev * 100).toFixed(1)}% → <b>${(ctx.price.yesNow * 100).toFixed(1)}%</b> (${ctx.price.deltaYesAbs >= 0 ? '+' : ''}${(ctx.price.deltaYesAbs * 100).toFixed(1)}%)`
+    : `YES: <b>${(ctx.price.yesNow * 100).toFixed(1)}%</b>`;
+
+  const volumeLine = ctx.volume.deltaVolume > 0
+    ? `📊 Volume: +$${formatNumber(ctx.volume.deltaVolume)}`
+    : '';
+
+  const rangeLine = ctx.price.yesRangeWindow > 0.01
+    ? `📉 Range: ${(ctx.price.yesMinWindow * 100).toFixed(0)}%-${(ctx.price.yesMaxWindow * 100).toFixed(0)}%`
+    : '';
+
+  const rankLine = ctx.relative.priceMoveRank !== 'rest' || ctx.relative.volumeDeltaRank !== 'rest'
+    ? `🏆 Rank: Price ${ctx.relative.priceMoveRank}, Volume ${ctx.relative.volumeDeltaRank}`
+    : '';
+
+  const lines = [
+    `🔴 <b>CRITICAL: ${escapeHtml(alert.ruleName)}</b>`,
+    '',
+    `📌 <b>${escapeHtml(truncate(alert.title, MAX_TITLE_LENGTH))}</b>`,
+    '',
+    reasonsLine,
+    '',
+    escapeHtml(truncate(alert.message, MAX_MESSAGE_LENGTH)),
+    '',
+    priceLine,
+    volumeLine,
+    rangeLine,
+    rankLine,
+    '',
+    formatInvestigationLinksHtml(alert.investigation),
+  ].filter(line => line !== '');
+
+  return lines.join('\n');
+}
+
+/**
+ * Format a single digest item (compact format)
+ */
+function formatDigestItem(item: DigestItem): string {
+  const alert = item.alert;
+  const ctx = alert.context;
+  const dir = formatPriceDirection(ctx.price.priceDirectionShort);
+
+  const priceInfo = ctx.price.yesPrev !== null
+    ? `${(ctx.price.yesPrev * 100).toFixed(0)}→${(ctx.price.yesNow * 100).toFixed(0)}%`
+    : `${(ctx.price.yesNow * 100).toFixed(0)}%`;
+
+  const escapedUrl = escapeUrl(alert.url);
+  const link = escapedUrl ? `<a href="${escapedUrl}">${escapeHtml(alert.ruleName)}</a>` : escapeHtml(alert.ruleName);
+
+  return `${dir} ${link}: ${priceInfo}`;
+}
+
+/**
+ * Format a digest event group
+ * FIX: Truncate event title to prevent long lines
+ */
+function formatDigestEventGroup(group: DigestEventGroup): string {
+  const lines: string[] = [];
+
+  // Event header (truncate to prevent long lines)
+  lines.push(`<b>${escapeHtml(truncate(group.title, MAX_TITLE_LENGTH))}</b>`);
+
+  // Items
+  for (const item of group.items) {
+    lines.push(`  • ${formatDigestItem(item)}`);
+  }
+
+  // Collapsed count
+  if (group.collapsedCount > 0) {
+    lines.push(`  <i>...and ${group.collapsedCount} more</i>`);
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Format a complete digest message
+ */
+export function formatDigestMessage(digest: DigestMessage): string {
+  const windowMins = Math.round((digest.windowEndMs - digest.windowStartMs) / 60000);
+
+  const lines: string[] = [
+    `📋 <b>Digest (${windowMins}min window)</b>`,
+    `${digest.totalAlerts} alerts across ${digest.totalEvents} events`,
+    '',
+  ];
+
+  // Add event groups
+  for (const group of digest.eventGroups) {
+    lines.push(formatDigestEventGroup(group));
+    lines.push('');
+  }
+
+  // Trim trailing empty line
+  if (lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Format number for display (with K/M suffixes)
+ */
+function formatNumber(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return n.toFixed(0);
+}
+
+/**
+ * Split long messages into multiple parts at safe boundaries
+ * FIX: Avoid splitting inside HTML tags by finding safe boundaries
+ */
+export function splitMessage(text: string, maxLength: number = TELEGRAM_MAX_LENGTH): string[] {
+  if (text.length <= maxLength) {
+    return [text];
+  }
+
+  const parts: string[] = [];
+  const lines = text.split('\n');
+  let current = '';
+
+  for (const line of lines) {
+    // If adding this line would exceed limit
+    if (current.length + line.length + 1 > maxLength) {
+      // Save current part
+      if (current) {
+        parts.push(current.trim());
+      }
+      // Start new part (handle very long single lines)
+      if (line.length > maxLength) {
+        // Force split long line - find safe boundary (not inside HTML tag)
+        let remaining = line;
+        while (remaining.length > maxLength) {
+          let splitPoint = maxLength;
+          // Look backwards for a safe split point (not inside <tag>)
+          // Find last '>' before maxLength or last space
+          const lastTagClose = remaining.lastIndexOf('>', splitPoint);
+          const lastSpace = remaining.lastIndexOf(' ', splitPoint);
+
+          // Prefer splitting after a tag close, then at a space
+          if (lastTagClose > splitPoint / 2) {
+            splitPoint = lastTagClose + 1;
+          } else if (lastSpace > splitPoint / 2) {
+            splitPoint = lastSpace + 1;
+          }
+          // If no safe point found, just split at maxLength (shouldn't happen with truncation)
+
+          parts.push(remaining.slice(0, splitPoint).trim());
+          remaining = remaining.slice(splitPoint);
+        }
+        if (remaining) {
+          current = remaining;
+        } else {
+          current = '';
+        }
+      } else {
+        current = line;
+      }
+    } else {
+      current = current ? `${current}\n${line}` : line;
+    }
+  }
+
+  if (current) {
+    parts.push(current.trim());
+  }
+
+  return parts;
+}
+
 export interface TelegramSendResult {
   success: boolean;
   messageId?: number;
   error?: string;
-  retryAfterMs?: number; // If rate limited, how long to wait
+  retryAfterMs?: number;
 }
 
 /**
@@ -104,7 +318,7 @@ export class TelegramClient {
   private botToken: string;
   private chatId: string;
   private baseUrl: string;
-  private rateLimitedUntil: number = 0; // Timestamp when rate limit expires
+  private rateLimitedUntil: number = 0;
 
   constructor(botToken: string = config.telegramBotToken, chatId: string = config.telegramChatId) {
     this.botToken = botToken;
@@ -112,26 +326,18 @@ export class TelegramClient {
     this.baseUrl = `${TELEGRAM_API_BASE}/bot${botToken}`;
   }
 
-  /**
-   * Check if we're currently rate limited
-   */
   private isRateLimited(): boolean {
     return Date.now() < this.rateLimitedUntil;
   }
 
-  /**
-   * Get remaining rate limit wait time in ms
-   */
   private getRateLimitWaitMs(): number {
     return Math.max(0, this.rateLimitedUntil - Date.now());
   }
 
   /**
    * Send a message to the configured chat
-   * Handles 429 rate limiting with Retry-After
    */
   async sendMessage(text: string, parseMode: 'HTML' | 'Markdown' = 'HTML'): Promise<TelegramSendResult> {
-    // Check if we're rate limited
     if (this.isRateLimited()) {
       const waitMs = this.getRateLimitWaitMs();
       console.warn(`[Telegram] Rate limited, waiting ${Math.round(waitMs / 1000)}s...`);
@@ -143,14 +349,12 @@ export class TelegramClient {
     try {
       const response = await fetchWithTimeout(url, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           chat_id: this.chatId,
           text,
           parse_mode: parseMode,
-          disable_web_page_preview: false,
+          disable_web_page_preview: true,
         }),
       });
 
@@ -161,42 +365,28 @@ export class TelegramClient {
         parameters?: { retry_after?: number };
       };
 
-      // Handle rate limiting (429)
       if (!data.ok && data.parameters?.retry_after) {
         const retryAfterSec = data.parameters.retry_after;
         const retryAfterMs = Math.min(retryAfterSec * 1000, MAX_BACKOFF_MS);
         this.rateLimitedUntil = Date.now() + retryAfterMs;
         console.warn(`[Telegram] Rate limited for ${retryAfterSec}s`);
-        return {
-          success: false,
-          error: `Rate limited, retry after ${retryAfterSec}s`,
-          retryAfterMs,
-        };
+        return { success: false, error: `Rate limited`, retryAfterMs };
       }
 
       if (!data.ok) {
-        return {
-          success: false,
-          error: data.description || 'Unknown Telegram API error',
-        };
+        return { success: false, error: data.description || 'Unknown error' };
       }
 
-      return {
-        success: true,
-        messageId: data.result?.message_id,
-      };
+      return { success: true, messageId: data.result?.message_id };
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
       const isTimeout = error instanceof Error && error.name === 'AbortError';
-      return {
-        success: false,
-        error: isTimeout ? 'Request timed out' : errorMessage,
-      };
+      return { success: false, error: isTimeout ? 'Request timed out' : errorMessage };
     }
   }
 
   /**
-   * Send an alert as a formatted Telegram message
+   * Send a V1 alert
    */
   async sendAlert(alert: AlertEvent): Promise<TelegramSendResult> {
     const message = formatAlertMessage(alert);
@@ -212,28 +402,74 @@ export class TelegramClient {
   }
 
   /**
-   * Send multiple alerts with rate limit awareness
-   * Stops sending if rate limited and returns partial results
+   * Send a critical alert (V2)
+   */
+  async sendCriticalAlert(alert: EnrichedAlert): Promise<TelegramSendResult[]> {
+    const message = formatCriticalAlert(alert);
+    const parts = splitMessage(message);
+    const results: TelegramSendResult[] = [];
+
+    for (const part of parts) {
+      if (results.length > 0) await sleep(DEFAULT_SEND_DELAY_MS);
+      const result = await this.sendMessage(part);
+      results.push(result);
+
+      if (result.retryAfterMs) {
+        await sleep(result.retryAfterMs);
+        const retry = await this.sendMessage(part);
+        results[results.length - 1] = retry;
+      }
+    }
+
+    if (results.every(r => r.success)) {
+      console.log(`[Telegram] Sent critical alert: ${alert.ruleName} for ${alert.title}`);
+    }
+
+    return results;
+  }
+
+  /**
+   * Send a digest message (V2)
+   */
+  async sendDigest(digest: DigestMessage): Promise<TelegramSendResult[]> {
+    const message = formatDigestMessage(digest);
+    const parts = splitMessage(message);
+    const results: TelegramSendResult[] = [];
+
+    for (const part of parts) {
+      if (results.length > 0) await sleep(DEFAULT_SEND_DELAY_MS);
+      const result = await this.sendMessage(part);
+      results.push(result);
+
+      if (result.retryAfterMs) {
+        await sleep(result.retryAfterMs);
+        const retry = await this.sendMessage(part);
+        results[results.length - 1] = retry;
+      }
+    }
+
+    if (results.every(r => r.success)) {
+      console.log(`[Telegram] Sent digest: ${digest.totalAlerts} alerts, ${digest.totalEvents} events`);
+    }
+
+    return results;
+  }
+
+  /**
+   * Send multiple V1 alerts
    */
   async sendAlerts(alerts: AlertEvent[]): Promise<TelegramSendResult[]> {
     const results: TelegramSendResult[] = [];
 
     for (const alert of alerts) {
-      // Add delay between messages to avoid triggering rate limits
-      if (results.length > 0) {
-        await sleep(DEFAULT_SEND_DELAY_MS);
-      }
-
+      if (results.length > 0) await sleep(DEFAULT_SEND_DELAY_MS);
       const result = await this.sendAlert(alert);
       results.push(result);
 
-      // If rate limited, wait and retry this one alert
       if (result.retryAfterMs) {
-        console.log(`[Telegram] Waiting ${Math.round(result.retryAfterMs / 1000)}s due to rate limit...`);
         await sleep(result.retryAfterMs);
-        // Retry the failed alert
-        const retryResult = await this.sendAlert(alert);
-        results[results.length - 1] = retryResult;
+        const retry = await this.sendAlert(alert);
+        results[results.length - 1] = retry;
       }
     }
 
@@ -241,8 +477,7 @@ export class TelegramClient {
   }
 
   /**
-   * Verify bot credentials using getMe API (no spam)
-   * Returns bot info if successful, null if failed
+   * Verify bot credentials
    */
   async verifyCredentials(): Promise<{ username: string; firstName: string } | null> {
     const url = `${this.baseUrl}/getMe`;
@@ -250,9 +485,7 @@ export class TelegramClient {
     try {
       const response = await fetchWithTimeout(url, {
         method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Content-Type': 'application/json' },
       });
 
       const data = (await response.json()) as {
@@ -266,10 +499,7 @@ export class TelegramClient {
         return null;
       }
 
-      return {
-        username: data.result.username,
-        firstName: data.result.first_name,
-      };
+      return { username: data.result.username, firstName: data.result.first_name };
     } catch (error) {
       console.error('[Telegram] getMe error:', error);
       return null;
@@ -277,7 +507,7 @@ export class TelegramClient {
   }
 
   /**
-   * Verify chat access by getting chat info (no message sent)
+   * Verify chat access
    */
   async verifyChatAccess(): Promise<boolean> {
     const url = `${this.baseUrl}/getChat`;
@@ -285,19 +515,11 @@ export class TelegramClient {
     try {
       const response = await fetchWithTimeout(url, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          chat_id: this.chatId,
-        }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: this.chatId }),
       });
 
-      const data = (await response.json()) as {
-        ok: boolean;
-        description?: string;
-      };
-
+      const data = (await response.json()) as { ok: boolean };
       return data.ok;
     } catch {
       return false;
@@ -305,11 +527,9 @@ export class TelegramClient {
   }
 
   /**
-   * Test connection without sending a message
-   * Verifies bot token and chat access
+   * Test connection
    */
   async testConnection(): Promise<boolean> {
-    // Verify bot token
     const botInfo = await this.verifyCredentials();
     if (!botInfo) {
       console.error('[Telegram] Invalid bot token');
@@ -317,10 +537,9 @@ export class TelegramClient {
     }
     console.log(`[Telegram] Bot verified: @${botInfo.username}`);
 
-    // Verify chat access
     const chatOk = await this.verifyChatAccess();
     if (!chatOk) {
-      console.error('[Telegram] Cannot access chat - make sure bot is added to the chat');
+      console.error('[Telegram] Cannot access chat');
       return false;
     }
     console.log('[Telegram] Chat access verified');
@@ -329,7 +548,7 @@ export class TelegramClient {
   }
 }
 
-// Singleton instance (lazy initialization to allow config to be loaded first)
+// Singleton
 let telegramClient: TelegramClient | null = null;
 
 export function getTelegramClient(): TelegramClient {

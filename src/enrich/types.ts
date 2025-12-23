@@ -84,6 +84,9 @@ export interface PollStats {
   volumeDeltas: number[];
   priceMoves: number[];
   alertsBySlug: Map<string, number>;
+  // Pre-sorted arrays for O(1) rank lookups
+  sortedVolumeDeltas: number[];
+  sortedPriceMoves: number[];
 }
 
 /**
