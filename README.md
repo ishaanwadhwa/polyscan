@@ -1,6 +1,6 @@
-# PolyScan V2 - Polymarket Scanner
+# PolyScan V2.1 - Polymarket Scanner
 
-A real-time Polymarket monitoring service that sends Telegram alerts for significant market events. V2 adds **context-rich alerts**, **critical/digest classification**, and **investigation links**.
+A real-time Polymarket monitoring service that sends Telegram alerts for significant market events. V2 adds **context-rich alerts**, **critical/digest classification**, and **investigation links**. V2.1 improves digest formatting with **aggregated rule lines** and **window metrics**.
 
 ## Features
 
@@ -15,6 +15,12 @@ A real-time Polymarket monitoring service that sends Telegram alerts for signifi
 - **Critical vs Digest** - High-impact alerts sent immediately; low-urgency batched into 5-min digests
 - **Investigation Links** - One-click links to Google News, X/Twitter, and web search
 - **Event Shock Detection** - Multiple markets in same event triggering = critical
+
+### V2.1 Digest Improvements
+- **Rule Aggregation** - Multiple alerts for the same rule are collapsed into one line
+- **Window Metrics** - Shows net price move and volume over the entire context window
+- **Jump Count** - Displays number of significant price changes (`n=X`)
+- **Per-Event Links** - Investigation links shown once per event group
 
 ## Quick Start
 
@@ -39,7 +45,7 @@ npm run build && npm start
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `TELEGRAM_BOT_TOKEN` | *required* | Your Telegram bot token from @BotFather |
-| `TELEGRAM_CHAT_ID` | *required* | Chat ID to send alerts to |
+| `TELEGRAM_CHAT_ID` | *required* | Chat ID(s) to send alerts to (comma-separated for multiple) |
 | `POLL_INTERVAL_MS` | 15000 | How often to poll Polymarket (ms) |
 | `HISTORY_SIZE` | 20 | Snapshots to keep per market |
 | `ALERT_COOLDOWN_MS` | 1800000 | Per-market alert cooldown (30 min) |
@@ -62,9 +68,10 @@ npm run build && npm start
 |----------|---------|-------------|
 | `DIGEST_ENABLED` | true | Enable digest bundling |
 | `DIGEST_WINDOW_MS` | 300000 | Digest window (5 min) |
-| `DIGEST_MAX_ITEMS_PER_EVENT` | 5 | Max alerts per event in digest |
+| `DIGEST_MAX_ITEMS_PER_EVENT` | 5 | Max rule aggregates per event in digest |
 | `DIGEST_MAX_EVENTS` | 10 | Max events in digest |
 | `CRITICAL_ENABLED` | true | Enable critical alerts |
+| `DIGEST_JUMP_EPS` | 0.005 | Min price change to count as a "jump" (0.5%) |
 
 ### V2 Critical Thresholds
 | Variable | Default | Description |
@@ -104,13 +111,41 @@ An alert is classified as **critical** if ANY of these conditions are met:
 - **C4**: ≥2 markets in same event trigger alerts
 - **C5**: Sustained price move ≥10% over 60 seconds
 
+### Digest Format (V2.1)
+
+Digest messages are grouped by event, with alerts aggregated by rule:
+
+```
+📋 Digest (5min window)
+12 alerts across 3 events
+
+Will Trump win 2024? (4 alerts)
+  • 📈 Price Jump: YES 45→52 (+7.0pp/5m), vol +$15.2K, rank p=top5, n=2
+  • 📊 Volume Spike: YES 51→52 (+1.0pp/5m), vol +$82.3K
+  🔍 PM | News | X | Web
+
+Bitcoin above $100k by EOY (3 alerts)
+  • 📈 Price Jump: YES 23→28 (+5.0pp/3m), vol +$8.1K
+  🔍 PM | News | X | Web
+```
+
+**Line format:** `{dir} {ruleName}: YES {start}→{end} ({deltaPp}pp/{windowMins}m), vol +${deltaVol}, rank p={priceRank} v={volRank}, n={count}`
+
+- **dir**: Price direction emoji (📈/📉/➡️)
+- **start/end**: Window start and end YES prices (%)
+- **deltaPp**: Net price change in percentage points
+- **windowMins**: Time span of the context window
+- **vol**: Volume delta (shown only if positive)
+- **rank**: Relative ranking vs other alerts (shown only if notable)
+- **n**: Alert count or jump count (shown only if >1)
+
 ### Digest Scoring
 Alerts in digest are ranked by score:
 - +3: Price jump rule
 - +2: Volume spike rule
 - +2: YES+NO inconsistency
 - +1: Top 5% volume delta
-- +1: Repeat trigger in window
+- +1: Multiple alerts for same rule (count bonus)
 
 ## Getting Telegram Credentials
 
@@ -125,7 +160,7 @@ Alerts in digest are ranked by score:
 
 ```
 ┌─────────────┐     ┌──────────────────┐     ┌─────────────┐
-│  Polymarket │────▶│  PolyScan V2     │────▶│  Telegram   │
+│  Polymarket │────▶│  PolyScan V2.1   │────▶│  Telegram   │
 │     API     │     │                  │     │     Bot     │
 └─────────────┘     └──────────────────┘     └─────────────┘
                            │
@@ -155,15 +190,15 @@ src/
 │   ├── volumeSpike.ts    # Volume spike detection
 │   └── index.ts          # Rule runner
 ├── enrich/
-│   ├── types.ts          # EnrichedAlert, AlertContext
-│   ├── context.ts        # Context computation
+│   ├── types.ts          # EnrichedAlert, AlertContext, WindowContext
+│   ├── context.ts        # Context + window metrics computation
 │   ├── severity.ts       # Critical vs digest classification
 │   ├── investigation.ts  # Investigation links
 │   └── index.ts          # Enrichment pipeline
 └── alerts/
     ├── telegram.ts       # Telegram sender + formatters
     ├── dedupe.ts         # Cooldown + rate limiting
-    └── digest.ts         # Digest buffer + scoring
+    └── digest.ts         # Digest buffer + rule aggregation
 ```
 
 ## License

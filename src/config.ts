@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 export interface Config {
   // Telegram
   telegramBotToken: string;
-  telegramChatId: string;
+  telegramChatIds: string[]; // Supports multiple chat IDs (comma-separated in env)
 
   // Polling
   pollIntervalMs: number;
@@ -56,6 +56,9 @@ export interface Config {
 
   // Context window size
   contextWindowSize: number;
+
+  // Digest jump epsilon (min price change to count as a "jump")
+  digestJumpEps: number;
 }
 
 class ConfigError extends Error {
@@ -193,6 +196,10 @@ export function loadConfig(): Config {
 
   const contextWindowSize = getEnvInt('CONTEXT_WINDOW_SIZE', 20);
 
+  // Digest jump epsilon: default = max(0.005, priceJumpAbs / 3)
+  const digestJumpEpsDefault = Math.max(0.005, priceJumpAbs / 3);
+  const digestJumpEps = getEnvFloat('DIGEST_JUMP_EPS', digestJumpEpsDefault);
+
   // === Validate V1 ranges ===
   validateRange('POLL_INTERVAL_MS', pollIntervalMs, 1000);
   validateRange('PRICE_JUMP_ABS', priceJumpAbs, 0, 1);
@@ -217,11 +224,23 @@ export function loadConfig(): Config {
   validateRange('CRIT_EVENT_SHOCK_COUNT', critEventShockCount, 1, 100);
   validateRange('CRIT_SUSTAINED_MOVE_ABS_60S', critSustainedMoveAbs60s, 0, 1);
   validateRange('CONTEXT_WINDOW_SIZE', contextWindowSize, 2, 1000);
+  validateRange('DIGEST_JUMP_EPS', digestJumpEps, 0, 1);
+
+  // Parse comma-separated chat IDs
+  const chatIdsRaw = getEnvString('TELEGRAM_CHAT_ID');
+  const telegramChatIds = chatIdsRaw
+    .split(',')
+    .map(id => id.trim())
+    .filter(id => id.length > 0);
+
+  if (telegramChatIds.length === 0) {
+    throw new ConfigError('TELEGRAM_CHAT_ID must contain at least one chat ID');
+  }
 
   return {
     // Telegram
     telegramBotToken: getEnvString('TELEGRAM_BOT_TOKEN'),
-    telegramChatId: getEnvString('TELEGRAM_CHAT_ID'),
+    telegramChatIds,
 
     // Polling
     pollIntervalMs,
@@ -265,6 +284,7 @@ export function loadConfig(): Config {
     critEventShockCount,
     critSustainedMoveAbs60s,
     contextWindowSize,
+    digestJumpEps,
   };
 }
 

@@ -40,6 +40,29 @@ export interface PriceContext {
 }
 
 /**
+ * Window-level metrics for digest enrichment
+ */
+export interface WindowContext {
+  // Net price move over window
+  windowYesStart: number;
+  windowYesEnd: number;
+  windowDeltaYesAbs: number;
+  windowDeltaYesPp: number; // deltaYesAbs * 100 (percentage points)
+
+  // Volume over window
+  windowVolumeStart: number | null;
+  windowVolumeEnd: number | null;
+  windowDeltaVolume: number;
+
+  // Time span
+  windowSeconds: number;
+
+  // Jump analysis
+  jumpCount: number; // Count of significant price changes
+  maxSingleJumpAbs: number; // Largest single jump in window
+}
+
+/**
  * Volume context derived from market history
  */
 export interface VolumeContext {
@@ -75,6 +98,7 @@ export interface AlertContext {
   volume: VolumeContext;
   time: TimeContext;
   relative: RelativeContext;
+  window: WindowContext;
 }
 
 /**

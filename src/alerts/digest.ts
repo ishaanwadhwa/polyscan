@@ -3,22 +3,28 @@ import type { AlertContext, EnrichedAlert, PollStats } from '../enrich/types.js'
 import { config } from '../config.js';
 
 /**
- * Digest item with scoring
+ * Aggregated alerts per rule within an event
+ * Collapses duplicate alerts for the same rule into a single line
  */
-export interface DigestItem {
-  alert: EnrichedAlert;
-  score: number;
+export interface DigestRuleAggregate {
+  ruleId: string;
+  ruleName: string;
+  count: number; // Number of alerts for this rule in the window
+  best: EnrichedAlert; // Highest scoring alert (used for display/link)
+  score: number; // Aggregate score
 }
 
 /**
  * Event group in a digest (grouped by slug)
+ * Items are now rule aggregates, not individual alerts
  */
 export interface DigestEventGroup {
   slug: string;
-  title: string; // Use first market title as event title
-  items: DigestItem[];
-  totalItems: number;
-  collapsedCount: number;
+  title: string;
+  items: DigestRuleAggregate[]; // Aggregated by ruleId
+  totalRules: number; // Total unique rules
+  collapsedRuleCount: number; // Rules not shown due to limit
+  totalAlertCount: number; // Total alerts in this event
 }
 
 /**
@@ -89,18 +95,12 @@ export function computeDigestScore(
 export class DigestBuffer {
   private items: EnrichedAlert[] = [];
   private windowStartMs: number = Date.now();
-  private repeatCounts: Map<string, number> = new Map(); // Track repeats for scoring
 
   /**
    * Add an alert to the digest buffer
    */
   add(alert: EnrichedAlert): void {
     this.items.push(alert);
-
-    // Track repeat triggers (market + rule)
-    const key = `${alert.marketId}:${alert.ruleId}`;
-    const count = this.repeatCounts.get(key) ?? 0;
-    this.repeatCounts.set(key, count + 1);
   }
 
   /**
@@ -143,7 +143,6 @@ export class DigestBuffer {
 
     // Reset buffer
     this.items = [];
-    this.repeatCounts.clear();
     this.windowStartMs = now;
 
     return message;
@@ -151,9 +150,10 @@ export class DigestBuffer {
 
   /**
    * Build digest message from current buffer
+   * V2.1: Aggregate by (slug, ruleId) to collapse duplicates
    */
   private buildDigestMessage(now: number): DigestMessage {
-    // Group by slug
+    // Group by slug first
     const groupsBySlug = new Map<string, EnrichedAlert[]>();
 
     for (const alert of this.items) {
@@ -162,42 +162,74 @@ export class DigestBuffer {
       groupsBySlug.set(alert.slug, group);
     }
 
-    // Build event groups with scoring and limits
+    // Build event groups with rule aggregation
     const eventGroups: DigestEventGroup[] = [];
 
     for (const [slug, alerts] of groupsBySlug) {
-      // Sort by digest score descending
-      const sorted = [...alerts].sort((a, b) => b.digestScore - a.digestScore);
+      // Aggregate by ruleId within this event
+      const byRule = new Map<string, EnrichedAlert[]>();
 
-      // Take top N items
-      const topItems = sorted.slice(0, config.digestMaxItemsPerEvent);
-      const collapsedCount = sorted.length - topItems.length;
+      for (const alert of alerts) {
+        const ruleAlerts = byRule.get(alert.ruleId) ?? [];
+        ruleAlerts.push(alert);
+        byRule.set(alert.ruleId, ruleAlerts);
+      }
 
-      // Add repeat bonus to scores
-      const items: DigestItem[] = topItems.map(alert => {
-        const key = `${alert.marketId}:${alert.ruleId}`;
-        const repeatCount = this.repeatCounts.get(key) ?? 1;
-        const repeatBonus = repeatCount > 1 ? 1 : 0;
-        return {
-          alert,
-          score: alert.digestScore + repeatBonus,
-        };
+      // Build rule aggregates
+      const aggregates: DigestRuleAggregate[] = [];
+
+      for (const [ruleId, ruleAlerts] of byRule) {
+        // Find best alert (highest digest score)
+        const sorted = [...ruleAlerts].sort((a, b) => b.digestScore - a.digestScore);
+        const best = sorted[0];
+
+        // Aggregate score: best score + bonus for count
+        const countBonus = ruleAlerts.length > 1 ? Math.min(ruleAlerts.length - 1, 3) : 0;
+        const score = best.digestScore + countBonus;
+
+        aggregates.push({
+          ruleId,
+          ruleName: best.ruleName,
+          count: ruleAlerts.length,
+          best,
+          score,
+        });
+      }
+
+      // Sort aggregates by score descending, tie-break by count
+      aggregates.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return b.count - a.count;
       });
+
+      // Apply limit (to aggregates, not individual alerts)
+      const topAggregates = aggregates.slice(0, config.digestMaxItemsPerEvent);
+      const collapsedRuleCount = aggregates.length - topAggregates.length;
+
+      // Determine event title (prefer the best scoring alert's title)
+      const bestOverall = alerts.reduce((a, b) => (b.digestScore > a.digestScore ? b : a));
+      const title = bestOverall.title.split('?')[0].trim();
 
       eventGroups.push({
         slug,
-        title: alerts[0].title.split('?')[0].trim(), // Use first part as event title
-        items,
-        totalItems: sorted.length,
-        collapsedCount,
+        title,
+        items: topAggregates,
+        totalRules: aggregates.length,
+        collapsedRuleCount,
+        totalAlertCount: alerts.length,
       });
     }
 
-    // Sort event groups by total score (sum of item scores)
+    // Sort event groups by weighted score: max*2 + sum
+    // This ensures "one huge move" wins over many medium items
     eventGroups.sort((a, b) => {
-      const scoreA = a.items.reduce((sum, i) => sum + i.score, 0);
-      const scoreB = b.items.reduce((sum, i) => sum + i.score, 0);
-      return scoreB - scoreA;
+      const maxA = Math.max(...a.items.map(i => i.score), 0);
+      const sumA = a.items.reduce((sum, i) => sum + i.score, 0);
+      const maxB = Math.max(...b.items.map(i => i.score), 0);
+      const sumB = b.items.reduce((sum, i) => sum + i.score, 0);
+      const weightedA = maxA * 2 + sumA;
+      const weightedB = maxB * 2 + sumB;
+      return weightedB - weightedA;
     });
 
     // Limit total events
@@ -209,7 +241,7 @@ export class DigestBuffer {
       eventGroups: limitedGroups,
       totalAlerts: this.items.length,
       totalEvents: groupsBySlug.size,
-      // Include all buffered alerts for proper dedup recording (including collapsed)
+      // Include ALL buffered alerts for proper dedup recording
       allAlerts: [...this.items],
     };
   }
@@ -225,4 +257,3 @@ export class DigestBuffer {
 
 // Singleton instance
 export const digestBuffer = new DigestBuffer();
-

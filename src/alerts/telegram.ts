@@ -1,7 +1,7 @@
 import type { AlertEvent } from '../rules/types.js';
 import type { EnrichedAlert } from '../enrich/types.js';
-import type { DigestMessage, DigestEventGroup, DigestItem } from './digest.js';
-import { formatInvestigationLinksHtml } from '../enrich/investigation.js';
+import type { DigestMessage, DigestEventGroup, DigestRuleAggregate } from './digest.js';
+import { formatInvestigationLinksHtml, buildInvestigationLinks } from '../enrich/investigation.js';
 import { config } from '../config.js';
 
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
@@ -141,41 +141,112 @@ export function formatCriticalAlert(alert: EnrichedAlert): string {
 }
 
 /**
- * Format a single digest item (compact format)
+ * Get direction from window delta
  */
-function formatDigestItem(item: DigestItem): string {
-  const alert = item.alert;
-  const ctx = alert.context;
-  const dir = formatPriceDirection(ctx.price.priceDirectionShort);
-
-  const priceInfo = ctx.price.yesPrev !== null
-    ? `${(ctx.price.yesPrev * 100).toFixed(0)}→${(ctx.price.yesNow * 100).toFixed(0)}%`
-    : `${(ctx.price.yesNow * 100).toFixed(0)}%`;
-
-  const escapedUrl = escapeUrl(alert.url);
-  const link = escapedUrl ? `<a href="${escapedUrl}">${escapeHtml(alert.ruleName)}</a>` : escapeHtml(alert.ruleName);
-
-  return `${dir} ${link}: ${priceInfo}`;
+function getWindowDirection(delta: number): string {
+  if (delta > 0.001) return '📈';
+  if (delta < -0.001) return '📉';
+  return '➡️';
 }
 
 /**
- * Format a digest event group
+ * Format a digest rule aggregate (V2.1 compact format with more context)
+ *
+ * Template: {dir} <a href="{url}">{ruleName}</a>: YES {start}→{end} ({deltaPp}pp/{windowMins}m), vol +${deltaVol}, rank p={priceRank} v={volRank}, n={count}
+ */
+function formatDigestRuleAggregate(agg: DigestRuleAggregate): string {
+  const alert = agg.best;
+  const ctx = alert.context;
+  const win = ctx.window;
+
+  // Direction from window delta (net move)
+  const dir = getWindowDirection(win.windowDeltaYesAbs);
+
+  // Link to market
+  const escapedUrl = escapeUrl(alert.url);
+  const link = escapedUrl
+    ? `<a href="${escapedUrl}">${escapeHtml(agg.ruleName)}</a>`
+    : escapeHtml(agg.ruleName);
+
+  // Price: YES start→end (deltaPp/windowMins)
+  const startPct = Math.round(win.windowYesStart * 100);
+  const endPct = Math.round(win.windowYesEnd * 100);
+  const deltaPp = win.windowDeltaYesPp.toFixed(1);
+  const windowMins = Math.max(1, Math.round(win.windowSeconds / 60));
+
+  // Build parts conditionally
+  const parts: string[] = [];
+
+  // Core: direction, rule link, price info
+  parts.push(`${dir} ${link}: YES ${startPct}→${endPct} (${deltaPp}pp/${windowMins}m)`);
+
+  // Volume (only if positive)
+  if (win.windowDeltaVolume > 0) {
+    parts.push(`vol +$${formatNumber(win.windowDeltaVolume)}`);
+  }
+
+  // Rank (only if not both 'rest')
+  const pRank = ctx.relative.priceMoveRank;
+  const vRank = ctx.relative.volumeDeltaRank;
+  if (pRank !== 'rest' || vRank !== 'rest') {
+    const rankParts: string[] = [];
+    if (pRank !== 'rest') rankParts.push(`p=${pRank}`);
+    if (vRank !== 'rest') rankParts.push(`v=${vRank}`);
+    parts.push(`rank ${rankParts.join(' ')}`);
+  }
+
+  // Count (only if >1 or jumpCount >1)
+  if (agg.count > 1 || win.jumpCount > 1) {
+    const n = Math.max(agg.count, win.jumpCount);
+    parts.push(`n=${n}`);
+  }
+
+  return parts.join(', ');
+}
+
+/**
+ * Format a digest event group (V2.1 with aggregated rules)
  * FIX: Truncate event title to prevent long lines
  */
 function formatDigestEventGroup(group: DigestEventGroup): string {
   const lines: string[] = [];
 
-  // Event header (truncate to prevent long lines)
-  lines.push(`<b>${escapeHtml(truncate(group.title, MAX_TITLE_LENGTH))}</b>`);
+  // Event header with alert count
+  const countSuffix = group.totalAlertCount > 1 ? ` (${group.totalAlertCount} alerts)` : '';
+  lines.push(`<b>${escapeHtml(truncate(group.title, MAX_TITLE_LENGTH))}</b>${countSuffix}`);
 
-  // Items
-  for (const item of group.items) {
-    lines.push(`  • ${formatDigestItem(item)}`);
+  // Rule aggregates (items are now DigestRuleAggregate[])
+  for (const agg of group.items) {
+    lines.push(`  • ${formatDigestRuleAggregate(agg)}`);
   }
 
-  // Collapsed count
-  if (group.collapsedCount > 0) {
-    lines.push(`  <i>...and ${group.collapsedCount} more</i>`);
+  // Collapsed rules count
+  if (group.collapsedRuleCount > 0) {
+    lines.push(`  <i>...and ${group.collapsedRuleCount} more rules</i>`);
+  }
+
+  // Investigation links for this event (use best alert from first aggregate)
+  // FIX: Omit invalid links instead of fallback to '#'
+  if (group.items.length > 0) {
+    const bestAlert = group.items[0].best;
+    const links = buildInvestigationLinks(group.title, group.slug, bestAlert.url);
+    const linkParts: string[] = [];
+
+    const pmUrl = escapeUrl(links.polymarket);
+    if (pmUrl) linkParts.push(`<a href="${pmUrl}">PM</a>`);
+
+    const newsUrl = escapeUrl(links.googleNews);
+    if (newsUrl) linkParts.push(`<a href="${newsUrl}">News</a>`);
+
+    const xUrl = escapeUrl(links.xSearch);
+    if (xUrl) linkParts.push(`<a href="${xUrl}">X</a>`);
+
+    const webUrl = escapeUrl(links.webSearch);
+    if (webUrl) linkParts.push(`<a href="${webUrl}">Web</a>`);
+
+    if (linkParts.length > 0) {
+      lines.push(`  🔍 ${linkParts.join(' | ')}`);
+    }
   }
 
   return lines.join('\n');
@@ -183,13 +254,22 @@ function formatDigestEventGroup(group: DigestEventGroup): string {
 
 /**
  * Format a complete digest message
+ * FIX: Clarify when showing subset of events
  */
 export function formatDigestMessage(digest: DigestMessage): string {
   const windowMins = Math.round((digest.windowEndMs - digest.windowStartMs) / 60000);
 
+  // Build header with truncation info
+  const shownEvents = digest.eventGroups.length;
+  const totalEvents = digest.totalEvents;
+  const eventInfo =
+    shownEvents < totalEvents
+      ? `showing top ${shownEvents} of ${totalEvents} events`
+      : `${totalEvents} events`;
+
   const lines: string[] = [
     `📋 <b>Digest (${windowMins}min window)</b>`,
-    `${digest.totalAlerts} alerts across ${digest.totalEvents} events`,
+    `${digest.totalAlerts} alerts, ${eventInfo}`,
     '',
   ];
 
@@ -283,6 +363,7 @@ export interface TelegramSendResult {
   messageId?: number;
   error?: string;
   retryAfterMs?: number;
+  chatId?: string; // Which chat this result is for (multi-chat support)
 }
 
 /**
@@ -313,16 +394,17 @@ function sleep(ms: number): Promise<void> {
 
 /**
  * Telegram Bot API client
+ * Supports sending to multiple chat IDs
  */
 export class TelegramClient {
   private botToken: string;
-  private chatId: string;
+  private chatIds: string[];
   private baseUrl: string;
   private rateLimitedUntil: number = 0;
 
-  constructor(botToken: string = config.telegramBotToken, chatId: string = config.telegramChatId) {
+  constructor(botToken: string = config.telegramBotToken, chatIds: string[] = config.telegramChatIds) {
     this.botToken = botToken;
-    this.chatId = chatId;
+    this.chatIds = chatIds;
     this.baseUrl = `${TELEGRAM_API_BASE}/bot${botToken}`;
   }
 
@@ -335,9 +417,13 @@ export class TelegramClient {
   }
 
   /**
-   * Send a message to the configured chat
+   * Send a message to a specific chat
    */
-  async sendMessage(text: string, parseMode: 'HTML' | 'Markdown' = 'HTML'): Promise<TelegramSendResult> {
+  private async sendMessageToChat(
+    chatId: string,
+    text: string,
+    parseMode: 'HTML' | 'Markdown' = 'HTML'
+  ): Promise<TelegramSendResult> {
     if (this.isRateLimited()) {
       const waitMs = this.getRateLimitWaitMs();
       console.warn(`[Telegram] Rate limited, waiting ${Math.round(waitMs / 1000)}s...`);
@@ -351,7 +437,7 @@ export class TelegramClient {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          chat_id: this.chatId,
+          chat_id: chatId,
           text,
           parse_mode: parseMode,
           disable_web_page_preview: true,
@@ -370,18 +456,46 @@ export class TelegramClient {
         const retryAfterMs = Math.min(retryAfterSec * 1000, MAX_BACKOFF_MS);
         this.rateLimitedUntil = Date.now() + retryAfterMs;
         console.warn(`[Telegram] Rate limited for ${retryAfterSec}s`);
-        return { success: false, error: `Rate limited`, retryAfterMs };
+        return { success: false, error: `Rate limited`, retryAfterMs, chatId };
       }
 
       if (!data.ok) {
-        return { success: false, error: data.description || 'Unknown error' };
+        return { success: false, error: data.description || 'Unknown error', chatId };
       }
 
-      return { success: true, messageId: data.result?.message_id };
+      return { success: true, messageId: data.result?.message_id, chatId };
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
       const isTimeout = error instanceof Error && error.name === 'AbortError';
-      return { success: false, error: isTimeout ? 'Request timed out' : errorMessage };
+      return { success: false, error: isTimeout ? 'Request timed out' : errorMessage, chatId };
+    }
+  }
+
+  /**
+   * Send a message to all configured chats
+   */
+  async sendMessage(text: string, parseMode: 'HTML' | 'Markdown' = 'HTML'): Promise<TelegramSendResult> {
+    // Send to all chats, return success if at least one succeeds
+    const results: TelegramSendResult[] = [];
+
+    for (const chatId of this.chatIds) {
+      const result = await this.sendMessageToChat(chatId, text, parseMode);
+      results.push(result);
+
+      // Small delay between chats to avoid rate limiting
+      if (this.chatIds.length > 1) {
+        await sleep(50);
+      }
+    }
+
+    // Return aggregated result
+    const successCount = results.filter(r => r.success).length;
+    if (successCount === this.chatIds.length) {
+      return { success: true };
+    } else if (successCount > 0) {
+      return { success: true, error: `Sent to ${successCount}/${this.chatIds.length} chats` };
+    } else {
+      return { success: false, error: results.map(r => r.error).join('; ') };
     }
   }
 
@@ -507,16 +621,16 @@ export class TelegramClient {
   }
 
   /**
-   * Verify chat access
+   * Verify access to a specific chat
    */
-  async verifyChatAccess(): Promise<boolean> {
+  private async verifySingleChatAccess(chatId: string): Promise<boolean> {
     const url = `${this.baseUrl}/getChat`;
 
     try {
       const response = await fetchWithTimeout(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chat_id: this.chatId }),
+        body: JSON.stringify({ chat_id: chatId }),
       });
 
       const data = (await response.json()) as { ok: boolean };
@@ -524,6 +638,25 @@ export class TelegramClient {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Verify access to all configured chats
+   */
+  async verifyChatAccess(): Promise<boolean> {
+    let allOk = true;
+
+    for (const chatId of this.chatIds) {
+      const ok = await this.verifySingleChatAccess(chatId);
+      if (ok) {
+        console.log(`[Telegram] Chat ${chatId} access verified ✓`);
+      } else {
+        console.error(`[Telegram] Cannot access chat ${chatId}`);
+        allOk = false;
+      }
+    }
+
+    return allOk;
   }
 
   /**
@@ -536,13 +669,13 @@ export class TelegramClient {
       return false;
     }
     console.log(`[Telegram] Bot verified: @${botInfo.username}`);
+    console.log(`[Telegram] Configured chats: ${this.chatIds.length}`);
 
     const chatOk = await this.verifyChatAccess();
     if (!chatOk) {
-      console.error('[Telegram] Cannot access chat');
+      console.error('[Telegram] Some chats are not accessible');
       return false;
     }
-    console.log('[Telegram] Chat access verified');
 
     return true;
   }

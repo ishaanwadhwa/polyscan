@@ -6,6 +6,7 @@ import type {
   VolumeContext,
   TimeContext,
   RelativeContext,
+  WindowContext,
   PollStats,
   PriceDirection,
   RankBucket,
@@ -184,6 +185,92 @@ function buildRelativeContext(
 }
 
 /**
+ * Build window context for digest enrichment
+ * Captures net move, jump count, and volume over the entire window
+ */
+function buildWindowContext(
+  current: MarketSnapshot,
+  history: MarketSnapshot[]
+): WindowContext {
+  const windowSize = Math.min(history.length, config.contextWindowSize);
+  const window = history.slice(-windowSize);
+
+  // Default empty window
+  if (window.length === 0) {
+    return {
+      windowYesStart: current.yesPrice,
+      windowYesEnd: current.yesPrice,
+      windowDeltaYesAbs: 0,
+      windowDeltaYesPp: 0,
+      windowVolumeStart: null,
+      windowVolumeEnd: null,
+      windowDeltaVolume: 0,
+      windowSeconds: 0,
+      jumpCount: 0,
+      maxSingleJumpAbs: 0,
+    };
+  }
+
+  const oldest = window[0];
+  const newest = window[window.length - 1];
+
+  // Net price move
+  const windowYesStart = oldest.yesPrice;
+  const windowYesEnd = newest.yesPrice;
+  const windowDeltaYesAbs = windowYesEnd - windowYesStart;
+  const windowDeltaYesPp = windowDeltaYesAbs * 100;
+
+  // Volume over window (prefer total, then 24h)
+  let windowVolumeStart: number | null = null;
+  let windowVolumeEnd: number | null = null;
+
+  if (oldest.volumeTotal !== undefined && newest.volumeTotal !== undefined) {
+    windowVolumeStart = oldest.volumeTotal;
+    windowVolumeEnd = newest.volumeTotal;
+  } else if (oldest.volume24h !== undefined && newest.volume24h !== undefined) {
+    windowVolumeStart = oldest.volume24h;
+    windowVolumeEnd = newest.volume24h;
+  }
+
+  // Only count positive volume delta
+  const windowDeltaVolume =
+    windowVolumeStart !== null && windowVolumeEnd !== null
+      ? Math.max(0, windowVolumeEnd - windowVolumeStart)
+      : 0;
+
+  // Time span
+  const windowSeconds = Math.round((newest.ts - oldest.ts) / 1000);
+
+  // Jump analysis: count significant price changes and find max jump
+  const jumpEps = config.digestJumpEps;
+  let jumpCount = 0;
+  let maxSingleJumpAbs = 0;
+
+  for (let i = 1; i < window.length; i++) {
+    const delta = Math.abs(window[i].yesPrice - window[i - 1].yesPrice);
+    if (delta >= jumpEps) {
+      jumpCount++;
+    }
+    if (delta > maxSingleJumpAbs) {
+      maxSingleJumpAbs = delta;
+    }
+  }
+
+  return {
+    windowYesStart,
+    windowYesEnd,
+    windowDeltaYesAbs,
+    windowDeltaYesPp,
+    windowVolumeStart,
+    windowVolumeEnd,
+    windowDeltaVolume,
+    windowSeconds,
+    jumpCount,
+    maxSingleJumpAbs,
+  };
+}
+
+/**
  * Build complete alert context
  */
 export function buildAlertContext(
@@ -222,6 +309,18 @@ export function buildAlertContext(
         volumeDeltaRank: 'rest',
         priceMoveRank: 'rest',
       },
+      window: {
+        windowYesStart: alert.yesPrice,
+        windowYesEnd: alert.yesPrice,
+        windowDeltaYesAbs: 0,
+        windowDeltaYesPp: 0,
+        windowVolumeStart: null,
+        windowVolumeEnd: null,
+        windowDeltaVolume: 0,
+        windowSeconds: 0,
+        jumpCount: 0,
+        maxSingleJumpAbs: 0,
+      },
     };
   }
 
@@ -229,12 +328,14 @@ export function buildAlertContext(
   const volumeContext = buildVolumeContext(current, history);
   const timeContext = buildTimeContext(current, history);
   const relativeContext = buildRelativeContext(priceContext, volumeContext, pollStats);
+  const windowContext = buildWindowContext(current, history);
 
   return {
     price: priceContext,
     volume: volumeContext,
     time: timeContext,
     relative: relativeContext,
+    window: windowContext,
   };
 }
 
